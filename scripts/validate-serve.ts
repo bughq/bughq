@@ -67,6 +67,30 @@ if (!await waitForPort(120_000)) {
   throw new Error(`The serve path did not start on port ${port}.\n${err}`)
 }
 
+/*
+ * An open port is not a ready server. `buddy serve` accepts connections a
+ * moment before the app behind it can answer, and a request in that window is
+ * reset (ECONNRESET), which failed this check and the deploy behind it on a
+ * server that served every route a second later. Wait for any HTTP response
+ * first; what the routes then return is what this check is about.
+ */
+async function waitForResponse(ms: number): Promise<boolean> {
+  const deadline = Date.now() + ms
+  while (Date.now() < deadline) {
+    try {
+      await (await fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(10_000) })).arrayBuffer()
+      return true
+    }
+    catch { await Bun.sleep(500) }
+  }
+  return false
+}
+
+if (!await waitForResponse(120_000)) {
+  proc.kill()
+  throw new Error(`The serve path accepted connections on port ${port} but never answered a request.`)
+}
+
 const unresolved: string[] = []
 const unreachable: string[] = []
 let checked = 0
