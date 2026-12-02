@@ -274,7 +274,7 @@ function installGuide(platform: string | null, key: string): InstallGuide {
       code: `# .env (the ingest key ships in the app, which is safe)\nBUGHQ_KEY=${key}\nBUGHQ_HOST=${INGEST_BASE}\n\n`
         + `# Option A — Drop-in opt-in Desktop Webview SDK (handles sessions, PII path\n`
         + `# scrubbing, offline batching, breadcrumbs, and user diagnostic reports):\n`
-        + `<script src="${INGEST_BASE}/api/desktop-sdk.js"></script>\n`
+        + `<script src="${INGEST_BASE}/api/desktop-sdk.js"><\/script>\n`
         + `<script>\n`
         + `  BugHQDesktop.init({\n`
         + `    key: '${key}',\n`
@@ -284,7 +284,7 @@ function installGuide(platform: string | null, key: string): InstallGuide {
         + `  })\n`
         + `  // Or let a user share a single failure report explicitly:\n`
         + `  // BugHQDesktop.captureReport({ title: 'Quick Clean failed', issues, force: true })\n`
-        + `</script>\n\n`
+        + `<\/script>\n\n`
         + `# Option B — Direct HTTP from a Bun/Node/Rust/Swift agent:\n`
         + `#   POST ${INGEST_BASE}/api/sessions      (launch sessions)\n`
         + `#   POST ${INGEST_BASE}/api/errors        (single event; home paths auto-scrubbed)\n`
