@@ -188,6 +188,14 @@ jobs:
           # point, so a red step here is a loud alarm, not a broken deploy.
           $SSH "cd ${APP_DIR}/current && set -a && . ${APP_DIR}/shared/.env && . ${APP_DIR}/shared/.env.keys && set +a && printf 'Y\nn\n' | bun node_modules/@stacksjs/buddy/dist/cli.js migrate --no-generate"
 
+          # Then prove it. `migrate` can exit 0 without applying a file (it
+          # refuses non-interactively, or reads another database), and this is
+          # the line in the run that says what production holds. Fails unless
+          # every migration in this release is applied and in effect; see
+          # scripts/check-migrations.ts. The release is already live here.
+          echo "== migrations in production =="
+          $SSH "cd ${APP_DIR}/current && set -a && . ${APP_DIR}/shared/.env && . ${APP_DIR}/shared/.env.keys && set +a && bun scripts/check-migrations.ts"
+
       - name: Smoke test production
         if: needs.determine-environment.outputs.environment == 'production'
         run: bun run deployment:smoke
