@@ -146,18 +146,18 @@ async function storeIngestEvent(
   body: Record<string, any>,
   parsedValue: { errorType: string, message: string, stack?: string, fingerprintParts: string[] | null },
   request: any,
-): Promise<{ status: number, body: Record<string, unknown>, headers?: Record<string, string> }> {
+): Promise<Response> {
   const now = new Date().toISOString()
 
   // Server-side off switch for console-derived issues.
   if (project.console_muted === true && parsedValue.errorType === 'ConsoleError')
-    return { status: 200, body: { ok: true, muted: true } }
+    return json({ ok: true, muted: true })
 
   // Meter this event against the owning account, and decide whether to keep it.
   const ownerId = project?.owner_id == null ? null : Number(project.owner_id)
   const quota = admitError(usageCounter, ownerId, ownerPro)
   if (!quota.accept)
-    return { status: 200, body: { ok: true, sampled: true }, headers: quota.headers }
+    return json({ ok: true, sampled: true }, 200, quota.headers)
 
   const { fingerprintParts: fpOverride } = parsedValue
   let { errorType, message, stack } = parsedValue
@@ -245,7 +245,7 @@ async function storeIngestEvent(
   ))?.[0]
 
   if (!rolled?.id)
-    return { status: 500, body: { error: 'could not record issue' } }
+    return json({ error: 'could not record issue' }, 500)
 
   const issueId = String(rolled.id)
   const isNewIssue = rolled.inserted === true
@@ -289,7 +289,7 @@ async function storeIngestEvent(
   if (sessionUpdate)
     await recordSessions(projectId, [sessionUpdate]).catch(err => console.error('[sessions] could not mark session:', err instanceof Error ? err.message : err))
 
-  return { status: 201, body: { ok: true, issue: issueId }, headers: quota.headers }
+  return json({ ok: true, issue: issueId }, 201, quota.headers)
 }
 
 async function errorIngest(request: any): Promise<Response> {
@@ -322,8 +322,7 @@ async function errorIngest(request: any): Promise<Response> {
 
   const ownerId = project?.owner_id == null ? null : Number(project.owner_id)
   const ownerPro = await isPro(ownerId)
-  const outcome = await storeIngestEvent(project, projectId, ownerPro, body, parsed.value, request)
-  return json(outcome.body, outcome.status, outcome.headers)
+  return storeIngestEvent(project, projectId, ownerPro, body, parsed.value, request)
 }
 
 route.post('/errors', errorIngest).skipCsrf()
@@ -368,22 +367,24 @@ async function errorBatchIngest(request: any): Promise<Response> {
   const issues: string[] = []
   let accepted = 0
   let sampled = 0
-  let lastHeaders: Record<string, string> | undefined
+  let lastUsageHeader: string | null = null
 
   for (const item of events) {
-    const outcome = await storeIngestEvent(project, projectId, ownerPro, item.body, item.envelope, request)
-    if (outcome.headers)
-      lastHeaders = outcome.headers
-    if (outcome.status === 201 && typeof outcome.body.issue === 'string') {
+    const res = await storeIngestEvent(project, projectId, ownerPro, item.body, item.envelope, request)
+    const usageHeader = res.headers.get(USAGE_HEADER)
+    if (usageHeader)
+      lastUsageHeader = usageHeader
+    const payload = await res.json().catch(() => ({})) as Record<string, unknown>
+    if (res.status === 201 && typeof payload.issue === 'string') {
       accepted++
-      issues.push(outcome.body.issue)
+      issues.push(payload.issue)
     }
-    else if (outcome.body.sampled) {
+    else if (payload.sampled) {
       sampled++
     }
   }
 
-  return json({ ok: true, accepted, sampled, issues }, 202, lastHeaders)
+  return json({ ok: true, accepted, sampled, issues }, 202, lastUsageHeader ? { [USAGE_HEADER]: lastUsageHeader } : {})
 }
 
 route.options('/errors/batch', () => new Response(null, { status: 204, headers: CORS }))
