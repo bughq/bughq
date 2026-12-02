@@ -8,10 +8,11 @@
  */
 
 import { createHash } from 'node:crypto'
+import { scrubHomePaths } from './scrub'
 
 /** Strip volatile tokens so equivalent messages fingerprint identically. */
 export function normalizeMessage(message: string): string {
-  return (message || '')
+  return scrubHomePaths(message || '')
     .replace(/0x[0-9a-f]+/gi, '0xADDR') // pointers
     .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, 'UUID')
     .replace(/\b\d+\b/g, 'N') // ids, counts, line numbers
@@ -28,7 +29,7 @@ export function topFrame(stack: string | undefined): string {
   const appFrame = lines.find(l => /\bat\b/.test(l) && !/node_modules|node:internal/.test(l))
   const frame = appFrame ?? lines[1] ?? ''
   // Drop the :line:col suffix so small drift doesn't change the fingerprint.
-  return frame.replace(/:\d+:\d+\)?$/, '').replace(/0x[0-9a-f]+/gi, '')
+  return scrubHomePaths(frame).replace(/:\d+:\d+\)?$/, '').replace(/0x[0-9a-f]+/gi, '')
 }
 
 /**

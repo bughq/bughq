@@ -21,7 +21,9 @@ import { categorize, culprit, fingerprint, fingerprintFromParts, issueTitle, ran
 import { authorizeIngest } from '../app/Errors/ingest'
 import { allowAlert, rateLimit } from '../app/Errors/limits'
 import { isDesktopPlatform, isNativePlatform, nativeCulprit, nativeFingerprintParts, parseNativeException, renderNativeStack } from '../app/Errors/native'
-import { buildMetadata, clip, col255, headerIngestKey, MAX_MESSAGE, MAX_STACK, parseIngestEnvelope } from '../app/Errors/payload'
+import { buildMetadata, clip, col255, headerIngestKey, MAX_MESSAGE, MAX_STACK, parseBatchEnvelope, parseIngestEnvelope } from '../app/Errors/payload'
+import { buildDesktopSdkScript } from '../app/Errors/desktop-sdk'
+import { scrubDesktopText, scrubValue } from '../app/Errors/scrub'
 import { sessionFromEvent } from '../app/Releases/health'
 import { parseSessions, recordSessions } from '../app/Releases/sessions'
 import { symbolicate, symbolicateJs } from '../app/Symbols/store'
@@ -119,114 +121,68 @@ async function ownsProject(user: any, projectId: string): Promise<boolean> {
 // ---------------------------------------------------------------------------
 
 route.options('/errors', () => new Response(null, { status: 204, headers: CORS }))
+route.options('/api/errors', () => new Response(null, { status: 204, headers: CORS }))
 
-route.post('/errors', async (request: any) => {
-  // Size cap first: reject oversized payloads before any work. Trust the
-  // Content-Length header for the cheap early-out; the router already parsed
-  // the body, but rejecting here still bounds what we store and validate.
-  const declaredLen = Number(request.headers?.get('content-length') || 0)
-  if (declaredLen > MAX_BODY_BYTES)
-    return json({ error: 'payload too large' }, 413)
-
-  const body = request.jsonBody ?? {}
-  // Content-Length is client-supplied (spoofable, and absent on chunked
-  // requests), so the header check above is only a cheap early-out. Bound the
-  // ACTUAL parsed payload too, or an understated/missing length slips past.
-  if (Buffer.byteLength(JSON.stringify(body)) > MAX_BODY_BYTES)
-    return json({ error: 'payload too large' }, 413)
-  const parsed = parseIngestEnvelope(body, headerIngestKey(request.headers))
-  if (!parsed.ok)
-    return json({ error: parsed.error }, 400)
-
-  // Per-IP quota across all projects (blunts a broad flood before we even hit
-  // the DB for the project lookup).
-  const ip = clientIp(request)
-  const ipLimit = await rateLimit(`ip:${ip}`, IP_LIMIT, RATE_WINDOW_MS)
-  if (!ipLimit.ok)
-    return json({ error: 'rate limited' }, 429, { 'Retry-After': String(ipLimit.retryAfter) })
-
-  // Resolve the project. The ingest key is globally unique, so it identifies the
-  // project on its own — a key-only client sends no project id at all (simpler
-  // than a Sentry DSN, which carries the project id in its path). When a client
-  // DOES send a project id we still honor it and require the key to match it.
-  const { providedKey, requestedProject } = parsed.value
-  let project = null
+async function lookupIngestProject(requestedProject: string | null, providedKey: string | null) {
   if (requestedProject) {
-    project = (await db.unsafe(
-      // owner_id rides along on a query that already runs, so metering the
-      // account costs nothing extra on the busiest endpoint in the app.
+    return (await db.unsafe(
       'SELECT id, ingest_key, is_active, owner_id, console_muted FROM projects WHERE id = $1 LIMIT 1',
       [String(requestedProject)],
     ))?.[0] ?? null
   }
-  else if (providedKey) {
-    project = (await db.unsafe(
+  if (providedKey) {
+    return (await db.unsafe(
       'SELECT id, ingest_key, is_active, owner_id, console_muted FROM projects WHERE ingest_key = $1 LIMIT 1',
       [String(providedKey)],
     ))?.[0] ?? null
   }
-  const auth = authorizeIngest(project, providedKey)
-  if (!auth.ok)
-    return json({ error: auth.error }, auth.status)
+  return null
+}
 
-  // Canonical project id for everything downstream (rate limit, grouping,
-  // inserts) — always the resolved row's id, never the raw request value.
-  const projectId = String(project.id)
-
-  // Per-project quota: the meaningful abuse dimension (a flood targets one
-  // project's key). Keyed after auth so an invalid key can't consume a
-  // project's budget.
-  const projLimit = await rateLimit(`proj:${projectId}`, PROJECT_LIMIT, RATE_WINDOW_MS)
-  if (!projLimit.ok)
-    return json({ error: 'rate limited' }, 429, { 'Retry-After': String(projLimit.retryAfter) })
-
+async function storeIngestEvent(
+  project: any,
+  projectId: string,
+  ownerPro: boolean,
+  body: Record<string, any>,
+  parsedValue: { errorType: string, message: string, stack?: string, fingerprintParts: string[] | null },
+  request: any,
+): Promise<{ status: number, body: Record<string, unknown>, headers?: Record<string, string> }> {
   const now = new Date().toISOString()
 
   // Server-side off switch for console-derived issues.
-  //
-  // Checked here, before the meter and before anything is written, so a muted
-  // project costs nothing — not an issue, not a row, not an event against its
-  // plan. Accepted rather than rejected: the SDK would retry a 4xx forever and
-  // the client cannot be told to stop, since apps like this one are static
-  // builds where changing a flag means a redeploy.
-  if (project.console_muted === true && parsed.value.errorType === 'ConsoleError')
-    return json({ ok: true, muted: true })
+  if (project.console_muted === true && parsedValue.errorType === 'ConsoleError')
+    return { status: 200, body: { ok: true, muted: true } }
 
   // Meter this event against the owning account, and decide whether to keep it.
-  //
-  // A Free account is taken in full up to 120% of its allowance
-  // (app/Billing/plans.ts), then one event in ten. A Pro account is counted
-  // and never limited. The answer is 2xx either way: an SDK retries anything
-  // else, which would turn "over the allowance" into more traffic for the
-  // same data. The account is told through X-HQ-Usage instead, on every
-  // response from here on.
-  //
-  // Placed here on purpose: authenticated, canonical projectId, the cheap
-  // flood-killer has already run, and NOTHING has been written. A check after
-  // the issue upsert would have already incremented issues.count for an event
-  // it then dropped, corrupting the number the dashboard, the alerts and the
-  // issue page all render.
-  //
-  // No round-trip for the count: see app/Billing/meter.ts. The plan is a
-  // cached verdict, queried at most once per account every ten seconds.
   const ownerId = project?.owner_id == null ? null : Number(project.owner_id)
-  const quota = admitError(usageCounter, ownerId, await isPro(ownerId))
+  const quota = admitError(usageCounter, ownerId, ownerPro)
   if (!quota.accept)
-    return json({ ok: true, sampled: true }, 200, quota.headers)
+    return { status: 200, body: { ok: true, sampled: true }, headers: quota.headers }
 
-  const { fingerprintParts: fpOverride } = parsed.value
-  let { errorType, message, stack } = parsed.value
+  const { fingerprintParts: fpOverride } = parsedValue
+  let { errorType, message, stack } = parsedValue
 
-  // Native crashes (iOS, Android, macOS, Windows, Linux) carry structured frames. Symbolicate them
-  // against the build's uploaded dSYM symbols or R8 mapping, then group on the
-  // crash type plus the top in-app frames instead of the message, which for a
-  // native crash is an address or an obfuscated class name. See
-  // app/Errors/native.ts.
   const platform = isNativePlatform(body.platform) ? body.platform : null
   const rawException = platform ? parseNativeException(body.exception) : null
   let nativeParts: string[] | null = null
   let nativeWhere: string | null = null
   let stored: Record<string, any> = body
+
+  // Desktop events frequently carry local user paths (`/Users/<name>/...`).
+  // Normalize them on ingest as well as in the SDK so usernames never land in
+  // stored issues and identical bugs across different machines share one issue.
+  if (isDesktopPlatform(platform)) {
+    message = clip(scrubDesktopText(message), MAX_MESSAGE)
+    if (stack)
+      stack = clip(scrubDesktopText(stack), MAX_STACK)
+    stored = {
+      ...body,
+      ...(body.extra && typeof body.extra === 'object' ? { extra: scrubValue(body.extra) } : {}),
+      ...(Array.isArray(body.breadcrumbs) ? { breadcrumbs: scrubValue(body.breadcrumbs) } : {}),
+      ...(body.report && typeof body.report === 'object' ? { report: scrubValue(body.report) } : {}),
+    }
+  }
+
   if (platform && rawException) {
     const sym = await symbolicate(projectId, platform, typeof body.release === 'string' ? body.release : null, rawException, {
       appPackage: typeof body.contexts?.app?.id === 'string' ? body.contexts.app.id : undefined,
@@ -234,70 +190,32 @@ route.post('/errors', async (request: any) => {
       message,
     })
     errorType = clip(sym.type ?? errorType, 255)
-    message = clip(sym.message ?? message, MAX_MESSAGE)
+    message = clip(isDesktopPlatform(platform) ? scrubDesktopText(sym.message ?? message) : (sym.message ?? message), MAX_MESSAGE)
     stack = clip(renderNativeStack(platform, errorType, message, sym.exception), MAX_STACK)
     nativeParts = nativeFingerprintParts(platform, errorType, sym.exception)
     nativeWhere = nativeCulprit(platform, sym.exception)
     stored = {
-      ...body,
+      ...stored,
       exception: sym.exception,
       symbolication: { symbolicated: sym.symbolicated, missing: sym.missing },
     }
   }
   else if (stack) {
-    // A JavaScript stack: a webview or Bun agent error from a desktop or
-    // mobile shell, or a minified browser bundle. Rewritten against the
-    // sourcemaps uploaded for its release BEFORE grouping, so the fingerprint
-    // is taken from `renderCheckout (src/app.ts)` and not from `i (app.js)`,
-    // which a minifier renames on every build. A release with no maps costs
-    // one cached lookup. See app/Symbols/sourcemap.ts.
     const js = await symbolicateJs(projectId, typeof body.release === 'string' ? body.release : null, stack, {
       expectMaps: isDesktopPlatform(platform),
     })
     if (js.symbolicated || js.missing.length) {
-      stack = clip(js.stack, MAX_STACK)
-      stored = { ...body, symbolication: { symbolicated: js.symbolicated, missing: js.missing } }
+      stack = clip(isDesktopPlatform(platform) ? scrubDesktopText(js.stack) : js.stack, MAX_STACK)
+      stored = { ...stored, symbolication: { symbolicated: js.symbolicated, missing: js.missing } }
     }
   }
 
-  // A client may force grouping with an explicit `fingerprint` array; otherwise
-  // native events group on their frames and everything else on type +
-  // normalized message + top stack frame.
   const fp = fpOverride
     ? fingerprintFromParts(fpOverride)
     : nativeParts
       ? fingerprintFromParts(nativeParts)
       : fingerprint(errorType, message, stack)
 
-  // Roll the occurrence into its Issue in ONE atomic statement.
-  //
-  // This used to be a SELECT followed by either an UPDATE that computed
-  // `count = read + 1` in application code, or an INSERT with no ON CONFLICT.
-  // Four defects fell out of that shape, and all four are fixed by making it
-  // one statement:
-  //
-  //   - Lost increments. Read-then-write is not atomic, so concurrent events
-  //     overwrote each other's count. Measured on live data: one issue stored 3
-  //     against 21 real error_events rows, another 2 against 11 — and `count` is
-  //     the number the dashboard, the alerts and the issue page all display.
-  //   - Ignore never stuck. The UPDATE wrote the literal 'unresolved' on every
-  //     repeat, so the next occurrence silently un-ignored an ignored issue.
-  //     The CASE below reopens only what was RESOLVED — which is the regression
-  //     the alert exists for — and leaves 'ignored' alone.
-  //   - last_seen could move BACKWARDS, because the last write to COMMIT won
-  //     rather than the one carrying the latest timestamp. That corrupts the
-  //     ordering the issue list is sorted by (ORDER BY last_seen DESC), so a
-  //     recurring error could fail to rise. GREATEST fixes it: the timestamps
-  //     are fixed-width ISO-8601 UTC, so lexical order is chronological order.
-  //   - Two concurrent FIRST sightings of one fingerprint raced the unique index
-  //     (project_id, fingerprint). The loser threw, the request 500'd, and the
-  //     event was lost outright — the error_events insert below is never
-  //     reached. ON CONFLICT turns the loser into an update.
-  //
-  // `prev` reads the pre-upsert status in the same snapshot; once the CASE has
-  // rewritten the row there is no other way to tell a regression from an
-  // ordinary repeat. `xmax = 0` is the standard way to ask an upsert whether it
-  // inserted or updated.
   const title = issueTitle(errorType, message)
   const where = nativeWhere ?? culprit(stack)
   const rolled = (await db.unsafe(
@@ -323,26 +241,16 @@ route.post('/errors', async (request: any) => {
      )
      SELECT up.id, up.count, up.inserted, (SELECT prev_status FROM prev) AS prev_status
        FROM up`,
-    // title is a text column; culprit/error_type/level are varchar(255), so
-    // those three stay capped or an oversized value aborts the insert.
     [randomId(), String(projectId), fp, title, col255(where), col255(errorType), col255(body.level ?? 'error'), now],
   ))?.[0]
 
-  // A statement that cannot fail silently: without a row there is no issue id to
-  // attach the event to, and attaching it to a fabricated one would corrupt the
-  // grouping this whole endpoint exists to do.
   if (!rolled?.id)
-    return json({ error: 'could not record issue' }, 500)
+    return { status: 500, body: { error: 'could not record issue' } }
 
   const issueId = String(rolled.id)
   const isNewIssue = rolled.inserted === true
-  // Only a RESOLVED issue coming back is a regression. An ignored one recurring
-  // is expected — that is what ignoring it meant — and must not alert.
   const isRegression = !isNewIssue && String(rolled.prev_status ?? '') === 'resolved'
 
-  // The two moments worth a human's attention. Fire-and-forget: mail and webhook
-  // transports must never slow or break the ingest path. Gated by the per-project
-  // throttle so a flood of unique errors cannot email-bomb.
   if ((isNewIssue || isRegression) && await allowAlert(String(projectId))) {
     const kind = isNewIssue ? 'new' : 'regression'
     dispatchAlerts(String(projectId), {
@@ -361,7 +269,6 @@ route.post('/errors', async (request: any) => {
     issue_id: issueId,
     message,
     stack: stack ?? null,
-    // varchar(255) columns — cap so an oversized value can't abort the insert.
     error_type: col255(errorType),
     category: col255(categorize(errorType, message)),
     severity: col255(body.level ?? 'error'),
@@ -378,16 +285,111 @@ route.post('/errors', async (request: any) => {
     timestamp: now,
   }).execute()
 
-  // Release health: a native event names the app session it happened in. A
-  // crash ends that session as crashed; any other error marks it errored.
-  // Browser SDKs send a per-tab session too, but those have no session pings
-  // to divide by, so only native platforms (mobile and desktop) count here.
   const sessionUpdate = sessionFromEvent(body, platform, rawException, now)
   if (sessionUpdate)
     await recordSessions(projectId, [sessionUpdate]).catch(err => console.error('[sessions] could not mark session:', err instanceof Error ? err.message : err))
 
-  return json({ ok: true, issue: issueId }, 201, quota.headers)
-}).skipCsrf() // public ingest: SDKs POST cross-origin with no CSRF cookie
+  return { status: 201, body: { ok: true, issue: issueId }, headers: quota.headers }
+}
+
+async function errorIngest(request: any): Promise<Response> {
+  const declaredLen = Number(request.headers?.get('content-length') || 0)
+  if (declaredLen > MAX_BODY_BYTES)
+    return json({ error: 'payload too large' }, 413)
+
+  const body = request.jsonBody ?? {}
+  if (Buffer.byteLength(JSON.stringify(body)) > MAX_BODY_BYTES)
+    return json({ error: 'payload too large' }, 413)
+  const parsed = parseIngestEnvelope(body, headerIngestKey(request.headers))
+  if (!parsed.ok)
+    return json({ error: parsed.error }, 400)
+
+  const ip = clientIp(request)
+  const ipLimit = await rateLimit(`ip:${ip}`, IP_LIMIT, RATE_WINDOW_MS)
+  if (!ipLimit.ok)
+    return json({ error: 'rate limited' }, 429, { 'Retry-After': String(ipLimit.retryAfter) })
+
+  const { providedKey, requestedProject } = parsed.value
+  const project = await lookupIngestProject(requestedProject, providedKey)
+  const auth = authorizeIngest(project, providedKey)
+  if (!auth.ok)
+    return json({ error: auth.error }, auth.status)
+
+  const projectId = String(project.id)
+  const projLimit = await rateLimit(`proj:${projectId}`, PROJECT_LIMIT, RATE_WINDOW_MS)
+  if (!projLimit.ok)
+    return json({ error: 'rate limited' }, 429, { 'Retry-After': String(projLimit.retryAfter) })
+
+  const ownerId = project?.owner_id == null ? null : Number(project.owner_id)
+  const ownerPro = await isPro(ownerId)
+  const outcome = await storeIngestEvent(project, projectId, ownerPro, body, parsed.value, request)
+  return json(outcome.body, outcome.status, outcome.headers)
+}
+
+route.post('/errors', errorIngest).skipCsrf()
+route.post('/api/errors', errorIngest).skipCsrf()
+
+/**
+ * `POST /api/errors/batch`: replay an offline desktop/mobile outbox in one
+ * HTTP round-trip (up to 25 events). Shares the exact same auth, rate-limit,
+ * metering, scrubbing, and issue-rollup pipeline as `POST /api/errors`.
+ */
+async function errorBatchIngest(request: any): Promise<Response> {
+  const maxBatchBytes = MAX_BODY_BYTES * 2
+  const declaredLen = Number(request.headers?.get('content-length') || 0)
+  if (declaredLen > maxBatchBytes)
+    return json({ error: 'payload too large' }, 413)
+
+  const body = request.jsonBody ?? {}
+  if (Buffer.byteLength(JSON.stringify(body)) > maxBatchBytes)
+    return json({ error: 'payload too large' }, 413)
+  const parsed = parseBatchEnvelope(body, headerIngestKey(request.headers))
+  if (!parsed.ok)
+    return json({ error: parsed.error }, 400)
+
+  const ip = clientIp(request)
+  const ipLimit = await rateLimit(`ip:${ip}`, IP_LIMIT, RATE_WINDOW_MS)
+  if (!ipLimit.ok)
+    return json({ error: 'rate limited' }, 429, { 'Retry-After': String(ipLimit.retryAfter) })
+
+  const { providedKey, requestedProject, events } = parsed.value
+  const project = await lookupIngestProject(requestedProject, providedKey)
+  const auth = authorizeIngest(project, providedKey)
+  if (!auth.ok)
+    return json({ error: auth.error }, auth.status)
+
+  const projectId = String(project.id)
+  const projLimit = await rateLimit(`proj:${projectId}`, PROJECT_LIMIT, RATE_WINDOW_MS)
+  if (!projLimit.ok)
+    return json({ error: 'rate limited' }, 429, { 'Retry-After': String(projLimit.retryAfter) })
+
+  const ownerId = project?.owner_id == null ? null : Number(project.owner_id)
+  const ownerPro = await isPro(ownerId)
+  const issues: string[] = []
+  let accepted = 0
+  let sampled = 0
+  let lastHeaders: Record<string, string> | undefined
+
+  for (const item of events) {
+    const outcome = await storeIngestEvent(project, projectId, ownerPro, item.body, item.envelope, request)
+    if (outcome.headers)
+      lastHeaders = outcome.headers
+    if (outcome.status === 201 && typeof outcome.body.issue === 'string') {
+      accepted++
+      issues.push(outcome.body.issue)
+    }
+    else if (outcome.body.sampled) {
+      sampled++
+    }
+  }
+
+  return json({ ok: true, accepted, sampled, issues }, 202, lastHeaders)
+}
+
+route.options('/errors/batch', () => new Response(null, { status: 204, headers: CORS }))
+route.options('/api/errors/batch', () => new Response(null, { status: 204, headers: CORS }))
+route.post('/errors/batch', errorBatchIngest).skipCsrf()
+route.post('/api/errors/batch', errorBatchIngest).skipCsrf()
 
 // ---------------------------------------------------------------------------
 // Session ingest (release health)
@@ -679,8 +681,17 @@ function sdkScript(request: any): Response {
   })
 }
 
+function desktopSdkScript(request: any): Response {
+  const origin = ingestUrl() || new URL(request.url).origin
+  return new Response(buildDesktopSdkScript(origin), {
+    headers: { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'public, max-age=3600', ...CORS },
+  })
+}
+
 route.get('/sdk.js', sdkScript)
 route.get('/api/sdk.js', sdkScript)
+route.get('/desktop-sdk.js', desktopSdkScript)
+route.get('/api/desktop-sdk.js', desktopSdkScript)
 
 /**
  * SDK heartbeat. "A client for this project loaded and identified itself."

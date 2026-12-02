@@ -272,17 +272,24 @@ function installGuide(platform: string | null, key: string): InstallGuide {
       label: platformLabel(p),
       install: '',
       code: `# .env (the ingest key ships in the app, which is safe)\nBUGHQ_KEY=${key}\nBUGHQ_HOST=${INGEST_BASE}\n\n`
-        + `# A launch, for crash-free sessions per release\n`
-        + `POST ${INGEST_BASE}/sessions\n`
-        + `X-BugHQ-Key: ${key}\n`
-        + `{ "id": "<uuid>", "platform": "${p}", "release": "1.0.0+41", "status": "ok" }\n\n`
-        + `# A webview or agent error; the stack is read with your sourcemaps\n`
-        + `POST ${INGEST_BASE}/errors\n`
-        + `X-BugHQ-Key: ${key}\n`
-        + `{ "platform": "${p}", "release": "1.0.0+41", "type": "TypeError",\n`
-        + `  "message": "...", "stack": "<error.stack>", "session": { "id": "<uuid>" } }\n\n`
-        + `# For readable stacks, create an upload token below, set\n`
-        + `# BUGHQ_UPLOAD_TOKEN in CI and upload each build's sourcemaps.`,
+        + `# Option A — Drop-in opt-in Desktop Webview SDK (handles sessions, PII path\n`
+        + `# scrubbing, offline batching, breadcrumbs, and user diagnostic reports):\n`
+        + `<script src="${INGEST_BASE}/api/desktop-sdk.js"></script>\n`
+        + `<script>\n`
+        + `  BugHQDesktop.init({\n`
+        + `    key: '${key}',\n`
+        + `    platform: '${p}',\n`
+        + `    release: '1.0.0+41',\n`
+        + `    enabled: userOptedIn, // false by default\n`
+        + `  })\n`
+        + `  // Or let a user share a single failure report explicitly:\n`
+        + `  // BugHQDesktop.captureReport({ title: 'Quick Clean failed', issues, force: true })\n`
+        + `</script>\n\n`
+        + `# Option B — Direct HTTP from a Bun/Node/Rust/Swift agent:\n`
+        + `#   POST ${INGEST_BASE}/api/sessions      (launch sessions)\n`
+        + `#   POST ${INGEST_BASE}/api/errors        (single event; home paths auto-scrubbed)\n`
+        + `#   POST ${INGEST_BASE}/api/errors/batch  (offline outbox replay, up to 25 events)\n`
+        + `# Upload sourcemaps or dSYM symbols in CI with BUGHQ_UPLOAD_TOKEN.`,
     }
   }
   if (p === 'laravel')

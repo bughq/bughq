@@ -1,9 +1,11 @@
 import { isNativePlatform } from './native'
+import { scrubValue } from './scrub'
 
 export const MAX_MESSAGE = 4096
 export const MAX_STACK = 24 * 1024
 export const MAX_METADATA_BYTES = 96 * 1024
 export const MAX_BREADCRUMBS = 100
+export const MAX_BATCH_EVENTS = 25
 
 export interface IngestEnvelope {
   providedKey: string | null
@@ -77,6 +79,61 @@ export function parseIngestEnvelope(body: Record<string, any>, headerKey?: unkno
   }
 }
 
+export interface BatchEnvelope {
+  providedKey: string | null
+  requestedProject: string | null
+  events: Array<{ body: Record<string, any>, envelope: IngestEnvelope }>
+}
+
+export type BatchEnvelopeResult =
+  | { ok: true, value: BatchEnvelope }
+  | { ok: false, error: 'missing events' | 'empty batch' }
+
+/**
+ * Parse a `POST /api/errors/batch` body (`{ events: [...] }`) used by desktop
+ * and mobile offline outboxes. Top-level fields (`platform`, `release`,
+ * `environment`, `contexts`, `session`) act as defaults for each event.
+ */
+export function parseBatchEnvelope(body: Record<string, any>, headerKey?: unknown): BatchEnvelopeResult {
+  if (!Array.isArray(body?.events))
+    return { ok: false, error: 'missing events' }
+
+  const providedKey = headerKey != null && String(headerKey) !== ''
+    ? String(headerKey)
+    : body.key != null && String(body.key) !== ''
+      ? String(body.key)
+      : null
+  const requestedProject = body.project != null
+    ? String(body.project)
+    : body.p != null
+      ? String(body.p)
+      : null
+
+  const defaults: Record<string, unknown> = {}
+  for (const field of ['platform', 'release', 'environment', 'contexts', 'session', 'os', 'framework'] as const) {
+    if (body[field] !== undefined)
+      defaults[field] = body[field]
+  }
+
+  const events: Array<{ body: Record<string, any>, envelope: IngestEnvelope }> = []
+  for (const raw of body.events.slice(0, MAX_BATCH_EVENTS)) {
+    if (!raw || typeof raw !== 'object')
+      continue
+    const merged = { ...defaults, ...(raw as Record<string, any>) }
+    const parsed = parseIngestEnvelope(merged, providedKey)
+    if (parsed.ok)
+      events.push({ body: merged, envelope: parsed.value })
+  }
+
+  if (!events.length)
+    return { ok: false, error: 'empty batch' }
+
+  return {
+    ok: true,
+    value: { providedKey, requestedProject, events },
+  }
+}
+
 export function buildMetadata(body: Record<string, unknown>): string | null {
   const metadata: Record<string, unknown> = {}
   if (body.extra && typeof body.extra === 'object')
@@ -111,6 +168,10 @@ export function buildMetadata(body: Record<string, unknown>): string | null {
     metadata.exception = body.exception
   if (body.symbolication && typeof body.symbolication === 'object')
     metadata.symbolication = body.symbolication
+  if (body.report && typeof body.report === 'object' && !Array.isArray(body.report))
+    metadata.report = scrubValue(body.report)
+  if (typeof body.consent === 'string' && (body.consent === 'opt-in' || body.consent === 'manual'))
+    metadata.consent = body.consent
   if (body.timestamp)
     metadata.client_timestamp = body.timestamp
   if (!Object.keys(metadata).length)

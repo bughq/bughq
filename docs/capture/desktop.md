@@ -5,13 +5,42 @@ description: Report crashes, sessions and JavaScript errors from a macOS, Window
 
 # Desktop apps
 
-A desktop app built as a native shell around a webview, with a Bun or Node agent process beside it, reports to BugHQ over the same HTTP API as a phone app. There is no desktop SDK to install: the app posts JSON, and this page is the whole contract.
+A desktop app built as a native shell around a webview, with a Bun or Node agent process beside it, can either load the zero-dependency opt-in Desktop SDK (`/api/desktop-sdk.js`) or post JSON directly to `/api/sessions`, `/api/errors`, and `/api/errors/batch`.
 
 | Source | What to send |
 | --- | --- |
-| A launch | A session, so releases have a crash-free rate |
-| A JavaScript error in the webview or the agent | An event with the error's `stack` string, read with your sourcemaps |
+| A launch | A session (`POST /api/sessions`), so releases have a crash-free rate |
+| A JavaScript error in the webview or the agent | An event (`POST /api/errors`) with the error's `stack` string, read with your sourcemaps |
+| An opt-in user diagnostic report | A structured `report` payload (`BugHQDesktop.captureReport(...)`) for partial/failed operations |
+| An offline outbox replay | A batch (`POST /api/errors/batch`) of up to 25 events in one request |
 | A native crash of the shell | An event with a structured `exception`, as on iOS and Android |
+
+Home directory usernames (`/Users/<name>/`, `/home/<name>/`, `C:\Users\<name>\`) and common auth tokens are scrubbed automatically to `~/` both in the Desktop SDK and on desktop ingest, so customer usernames are never stored and identical bugs group into one issue across machines.
+
+## Drop-in Desktop SDK (opt-in by default)
+
+Load `/api/desktop-sdk.js` in your webview to get opt-in consent gating (`enabled: false` by default), automatic PII path scrubbing, release sessions, breadcrumbs, offline batch replay, and user-initiated diagnostic reports:
+
+```html
+<script src="https://bughq.org/api/desktop-sdk.js"></script>
+<script>
+  BugHQDesktop.init({
+    key: 'bughq_your_project_key',
+    platform: 'macos', // 'macos' | 'windows' | 'linux'
+    release: '1.1.0+42',
+    enabled: false, // toggle via BugHQDesktop.setEnabled(true) when the user opts in
+  })
+
+  // One-click user-approved failure report (even if automatic reporting is off):
+  BugHQDesktop.captureReport({
+    title: 'Quick Clean finished with issues',
+    category: 'quick-clean',
+    summary: '55 cleaned · 2 failed',
+    issues: ['~/Library/Caches/Example · EPERM'],
+    force: true,
+  })
+</script>
+```
 
 ## Create the project
 
