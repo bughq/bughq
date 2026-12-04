@@ -36,7 +36,7 @@ useHead({ title: 'Create your account - bughq' })
 
 <script client>
 import { connectReturn } from '../data/connect-return'
-import { createHoneypot } from '../../storage/framework/defaults/functions/honeypot'
+import { createHoneypot } from '../functions/honeypot'
 
 // Read for `next`, which is honoured only when it is this site's connect
 // approve page; `connectReturn` explains why nothing else is followed.
