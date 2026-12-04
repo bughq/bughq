@@ -36,6 +36,7 @@ useHead({ title: 'Create your account - bughq' })
 
 <script client>
 import { connectReturn } from '../data/connect-return'
+import { createHoneypot } from '../../storage/framework/defaults/functions/honeypot'
 
 // Read for `next`, which is honoured only when it is this site's connect
 // approve page; `connectReturn` explains why nothing else is followed.
@@ -45,6 +46,8 @@ const route = useRoute()
 // uncontrolled and read from the submit event; error/loading are signals.
 const error = state('')
 const loading = state(false)
+// Trap + time-on-form, read by the route's `honeypot:strict` middleware.
+const honeypot = createHoneypot()
 
 /** What POST /register answers with, on either outcome. */
 interface RegisterResponse {
@@ -123,6 +126,7 @@ async function handleSubmit(e: SubmitEvent): Promise<void> {
         name: fieldValue(form, 'name'),
         email: fieldValue(form, 'email'),
         password,
+        ...honeypot.fields(),
       }),
     })
     // Read before the body: the rate limiter answers with the remaining window
@@ -174,6 +178,13 @@ async function handleSubmit(e: SubmitEvent): Promise<void> {
     @endif
 
     <form @submit="handleSubmit" class="flex flex-col gap-4">
+      <!-- Off-screen trap. People never see or reach it, so anything typed in it
+           came from a bot that fills every input. Not display:none, which many
+           bots skip. -->
+      <div class="absolute overflow-hidden h-px w-px -left-[9999px]" aria-hidden="true">
+        <label for="register-website">Leave this empty</label>
+        <input id="register-website" name="website" type="text" tabindex="-1" autocomplete="off" @input="honeypot.set($event.target.value)">
+      </div>
       @if (error())
         <div id="form-error" role="alert" class="py-2 err notice-box">{{ error() }}</div>
       @endif

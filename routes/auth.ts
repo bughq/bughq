@@ -16,7 +16,11 @@ import { response, route } from '@stacksjs/router'
  * limits are kept.
  */
 route.post('/login', 'Actions/Auth/LoginAction').skipCsrf().rateLimit(5, 'minute')
-route.post('/register', 'Actions/Auth/RegisterAction').skipCsrf().rateLimit(3, 'minute')
+// `honeypot:strict`: the page sends the trap and timing fields (register.stx),
+// so a request without them was posted straight at the endpoint. On a Stacks
+// release without strict mode the parameter is ignored and the trap and timing
+// checks still run.
+route.post('/register', 'Actions/Auth/RegisterAction').middleware('honeypot:strict').skipCsrf().rateLimit(3, 'minute')
 // Second step for a 2FA-enabled account: exchange the LoginAction challenge +
 // TOTP code for a real session. Dormant until an enrollment UI exists, but
 // wired so an enabled account can never lock out.

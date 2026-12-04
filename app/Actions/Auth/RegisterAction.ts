@@ -5,6 +5,7 @@ import { Auth, register } from '@stacksjs/auth'
 import { response } from '@stacksjs/router'
 import { schema } from '@stacksjs/validation'
 import { buildAuthCookie } from '../../Support/authCookie'
+import { LINK_IN_NAME_MESSAGE, nameContainsLink } from '../../Support/signup-guard'
 
 /**
  * Project override of the framework's default RegisterAction (registered by
@@ -46,6 +47,11 @@ export default new Action({
     const email = String(request.get('email') ?? '').trim().toLowerCase()
     const password = request.get('password')
     const name = request.get('name')
+
+    // Before anything is written or emailed: a link in the name is how signup
+    // spam turns our welcome email into its delivery channel.
+    if (nameContainsLink(name))
+      return response.json({ message: LINK_IN_NAME_MESSAGE }, { status: 422 })
 
     const result = await register({ email, password, name })
 
